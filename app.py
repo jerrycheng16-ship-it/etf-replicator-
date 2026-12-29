@@ -511,4 +511,80 @@ if run_btn:
   )
   fig.add_trace(
       go.Scatter(
-          x=best["port_cum"].
+          x=best["port_cum"].index,
+          y=(best["port_cum"] - 1) * 100,
+          mode="lines",
+          name="最佳 ETF 組合",
+          line=dict(
+              color="#2ca02c" if best["beat"] else "#ff7f0e",
+              width=2.5,
+              dash="dash",
+          ),
+      )
+  )
+  fig.update_layout(
+      xaxis_title="日期",
+      yaxis_title="累積報酬率 (%)",
+      hovermode="x unified",
+      legend=dict(
+          orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1
+      ),
+      height=450,
+  )
+  st.plotly_chart(fig, use_container_width=True)
+
+  # 排行榜表格
+  st.subheader(f"📋 前 5 名符合條件的 {n_etfs} 檔 ETF 組合")
+  top_rows = []
+  for i, r in enumerate(display_pool[:5], start=1):
+    combo_desc = " / ".join([
+        f"{e} ({w*100:.1f}%)"
+        for e, w in zip(r["combo"], r["weights"])
+        if w > 0.005
+    ])
+    top_rows.append({
+        "排名": i,
+        "ETF 組合與權重": combo_desc,
+        "是否打敗籃子": "✅ 是" if r["beat"] else "❌ 否",
+        "超額報酬 (%)": round(r["alpha"] * 100, 2),
+        "相關係數": round(r["corr"], 4),
+        "年化追蹤誤差 (%)": round(r["tracking_error"] * 100, 2),
+        "組合累積報酬 (%)": round((r["port_cum"].iloc[-1] - 1) * 100, 2),
+    })
+  st.dataframe(pd.DataFrame(top_rows), use_container_width=True, hide_index=True)
+
+  with st.expander("查看各標的資料起始日與股票籃子權重"):
+    info_rows = []
+    for t in all_tickers:
+      d_str = (
+          first_valid_dates[t].strftime("%Y-%m-%d")
+          if pd.notna(first_valid_dates[t])
+          else "無資料"
+      )
+      is_basket = t in stock_tickers
+      w_pct = (
+          round(stock_weights[stock_tickers.index(t)] * 100, 2)
+          if is_basket
+          else "-"
+      )
+      info_rows.append({
+          "代號": t,
+          "類別": "股票籃子" if is_basket else "ETF 候選池",
+          "籃子權重 (%)": w_pct,
+          "最早有效資料日": d_str,
+      })
+    st.dataframe(
+        pd.DataFrame(info_rows), use_container_width=True, hide_index=True
+    )
+
+  st.caption(
+      f"實際對齊資料期間：{prices.index[0].strftime('%Y-%m-%d')} 至"
+      f" {prices.index[-1].strftime('%Y-%m-%d')}（共 {len(prices)}"
+      " 個共同交易日，採用還原股價計算）。"
+  )
+
+else:
+  st.info(
+      "👈 請在左側匯入 MoneyDJ 基金或手動輸入股票籃子，然後點擊「**"
+      "🚀 開始分析**」。"
+  )
