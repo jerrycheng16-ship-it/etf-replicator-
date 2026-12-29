@@ -216,4 +216,246 @@ if "auto_weights" not in st.session_state:
   st.session_state["auto_weights"] = {}
 if "imported_fund_name" not in st.session_state:
   st.session_state["imported_fund_name"] = ""
-if "imported_holdings_df" not in st.session_
+if "imported_holdings_df" not in st.session_state:
+  st.session_state["imported_holdings_df"] = None
+
+# --- 側邊欄參數設定 ---
+with st.sidebar:
+  with st.expander("🔍 從 MoneyDJ 自動匯入基金前十大持股", expanded=True):
+    st.caption(
+        "請貼上 MoneyDJ 基金代碼（例如 `ACUI25-UB0031`）或含 `?a=代碼` 的持股網址"
+    )
+    dj_input = st.text_input("MoneyDJ 基金代碼或網址", value="")
+    if st.button("抓取並自動轉換代碼", use_container_width=True):
+      if dj_input:
+        with st.spinner("正在爬取 MoneyDJ 並反查 Yahoo Finance 代碼..."):
+          fund_name, raw_holdings = fetch_moneydj_holdings(dj_input)
+          if not raw_holdings:
+            st.error("抓取失敗！請確認貼上的是「基金代碼」或「持股明細頁網址」（非首頁）。")
+          else:
+            found_tickers = []
+            found_weights = {}
+            preview_rows = []
+            unmatched = []
+
+            for name, w in raw_holdings:
+              ticker = search_yahoo_ticker(name)
+              if ticker:
+                found_tickers.append(ticker)
+                found_weights[ticker] = w
+                # 同步更新 number_input 的 key 值，確保介面立刻顯示新權重
+                st.session_state[f"w_{ticker}"] = float(w)
+                preview_rows.append({
+                    "原始持股名稱": name,
+                    "轉換代碼": ticker,
+                    "權重 (%)": w,
+                })
+              else:
+                unmatched.append(name)
+                preview_rows.append({
+                    "原始持股名稱": name,
+                    "轉換代碼": "❌ 未找到",
+                    "權重 (%)": w,
+                })
+
+            st.session_state["imported_fund_name"] = fund_name
+            st.session_state["imported_holdings_df"] = pd.DataFrame(
+                preview_rows
+            )
+            st.session_state["auto_tickers"] = ", ".join(found_tickers)
+            st.session_state["auto_weights"] = found_weights
+            st.session_state["weight_mode_radio"] = "自訂權重"
+
+            st.success(f"已抓取：**{fund_name}**（成功轉換 {len(found_tickers)} 檔）")
+            if unmatched:
+              st.warning(f"無法自動辨識代碼：{', '.join(unmatched)}")
+      else:
+        st.warning("請先輸入基金代碼或網址。")
+
+  st.header("1. 輸入股票籃子 (建議 7~15 檔)")
+  tickers_input = st.text_area(
+      "請輸入股票代號（以逗號或換行分隔，台股請加 .TW）",
+      value=st.session_state["auto_tickers"],
+      height=110,
+  )
+
+  raw_tickers = [
+      t.strip().upper()
+      for t in tickers_input.replace("\n", ",").split(",")
+      if t.strip()
+  ]
+  stock_tickers = list(dict.fromkeys(raw_tickers))
+
+  if len(stock_tickers) < 1:
+    st.error("請至少輸入 1 檔股票。")
+    st.stop()
+  elif len(stock_tickers) < 7 or len(stock_tickers) > 15:
+    st.warning(
+        f"目前輸入了 {len(stock_tickers)} 檔股票（建議範圍為 7~15"
+        " 檔，程式仍可正常執行）。"
+    )
+  else:
+    st.success(f"已讀取 {len(stock_tickers)} 檔股票。")
+
+  st.header("2. 股票籃子權重設定")
+  weight_mode = st.radio(
+      "權重模式", ["等權重 (Equal Weight)", "自訂權重"], key="weight_mode_radio"
+  )
+  stock_weights = np.ones(len(stock_tickers)) / len(stock_tickers)
+
+  if weight_mode == "自訂權重":
+    st.caption("已自動帶入匯入權重（系統運算時會自動正規化為總和 100%）")
+    custom_w = []
+    for t in stock_tickers:
+      default_w = float(st.session_state["auto_weights"].get(t, 1.0))
+      w = st.number_input(
+          f"{t} 權重 (%)",
+          min_value=0.0,
+          value=default_w,
+          step=0.1,
+          key=f"w_{t}",
+      )
+      custom_w.append(w)
+    total_w = sum(custom_w)
+    if total_w > 0:
+      stock_weights = np.array(custom_w) / total_w
+    else:
+      st.error("總權重必須大於 0")
+      st.stop()
+
+  st.header("3. 回測與篩選條件")
+  years = st.slider("回測期間（年）", min_value=1, max_value=10, value=3, step=1)
+  n_etfs = st.selectbox("選擇要由幾檔 ETF 組成", options=[1, 2, 3], index=1)
+
+  require_beat = st.checkbox("強制要求 ETF 組合報酬率打敗股票籃子", value=True)
+  min_alpha_pct = st.number_input(
+      "至少要贏過多少？(超額累積報酬 %)",
+      min_value=0.0,
+      value=0.0,
+      step=1.0,
+  )
+
+  sort_metric = st.radio(
+      "符合條件後的最佳化排序依據",
+      [
+          "日報酬相關係數最高 (Correlation Max)",
+          "年化追蹤誤差最小 (Tracking Error Min)",
+      ],
+  )
+
+  run_btn = st.button("🚀 開始分析", type="primary", use_container_width=True)
+
+# --- 主畫面：若已匯入基金，先顯示確認卡片與持股明細 ---
+if st.session_state["imported_fund_name"]:
+  with st.container(border=True):
+    st.markdown(f"### 🏦 目前已匯入基金：{st.session_state['imported_fund_name']}")
+    if st.session_state["imported_holdings_df"] is not None:
+      with st.expander("展開核對 MoneyDJ 原始持股與轉換代碼", expanded=True):
+        st.dataframe(
+            st.session_state["imported_holdings_df"],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+# --- 主程式執行邏輯 ---
+if run_btn:
+  end_date = datetime.today()
+  start_date = end_date - timedelta(days=int(years * 365.25))
+  all_tickers = list(dict.fromkeys(stock_tickers + ETF_POOL))
+
+  with st.spinner("正在下載歷史股價並進行最佳化篩選..."):
+    prices = load_price_data(
+        all_tickers,
+        start_date.strftime("%Y-%m-%d"),
+        end_date.strftime("%Y-%m-%d"),
+    )
+
+    missing_tickers = [
+        t
+        for t in all_tickers
+        if t not in prices.columns or prices[t].isna().all()
+    ]
+    if missing_tickers:
+      st.error(
+          "以下代號無法取得資料，請檢查拼寫（台股請加"
+          f" .TW）：{', '.join(missing_tickers)}"
+      )
+      st.stop()
+
+    first_valid_dates = prices.apply(lambda col: col.first_valid_index())
+    latest_start_ticker = first_valid_dates.idxmax()
+    latest_start_date = first_valid_dates.max()
+
+    if (latest_start_date - pd.to_datetime(start_date)).days > 30:
+      st.warning(
+          f"⚠️ 您設定回測 **{years} 年**（從 {start_date.strftime('%Y-%m-%d')}"
+          f" 起），但因 **{latest_start_ticker}** 最早資料從"
+          f" **{latest_start_date.strftime('%Y-%m-%d')}**"
+          " 才開始，系統已自動對齊至該日期。若想看更長歷史，請移除該檔股票。"
+      )
+
+    prices = prices.dropna()
+    if len(prices) < 60:
+      st.error("共同交易日資料過少，請移除近期上市的股票或縮短回測年數。")
+      st.stop()
+
+    returns = prices.pct_change().dropna()
+    basket_returns = returns[stock_tickers].dot(stock_weights)
+    basket_cum = (1 + basket_returns).cumprod()
+
+    etf_returns = returns[ETF_POOL]
+    etf_cum = (1 + etf_returns).cumprod()
+
+    results = []
+    for combo in combinations(ETF_POOL, n_etfs):
+      combo_list = list(combo)
+      w, beat, alpha, te, corr, p_ret, p_cum = optimize_etf_combo(
+          basket_returns,
+          basket_cum,
+          etf_returns[combo_list],
+          etf_cum[combo_list],
+          sort_metric,
+          require_beat,
+          min_alpha_pct,
+      )
+      results.append({
+          "combo": combo_list,
+          "weights": w,
+          "beat": beat,
+          "alpha": alpha,
+          "tracking_error": te,
+          "corr": corr,
+          "port_ret": p_ret,
+          "port_cum": pd.Series(p_cum, index=basket_cum.index),
+      })
+
+    if require_beat:
+      qualified = [r for r in results if r["beat"]]
+      if not qualified:
+        st.warning(
+            f"⚠️ 在實際回測區間內，沒有任何 {n_etfs} 檔 ETF"
+            f" 組合能打敗股票籃子（超額報酬 ≥"
+            f" {min_alpha_pct}%）。以下改為顯示**表現最強/差距最小**的組合供參考："
+        )
+        display_pool = results
+        display_pool.sort(key=lambda x: x["alpha"], reverse=True)
+      else:
+        st.success(f"✅ 共有 **{len(qualified)}** 個 ETF 組合成功打敗股票籃子！")
+        display_pool = qualified
+        if "相關係數" in sort_metric:
+          display_pool.sort(key=lambda x: x["corr"], reverse=True)
+        else:
+          display_pool.sort(key=lambda x: x["tracking_error"])
+    else:
+      display_pool = results
+      if "相關係數" in sort_metric:
+        display_pool.sort(key=lambda x: x["corr"], reverse=True)
+      else:
+        display_pool.sort(key=lambda x: x["tracking_error"])
+
+    best = display_pool[0]
+
+  # --- 顯示最佳結果 ---
+  st.subheader(f"🏆 最佳 ETF 組合（{n_etfs} 檔）")
+
+  col1, col2, col3, col4 = st.columns(4)
