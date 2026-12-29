@@ -41,84 +41,103 @@ def search_yahoo_ticker(company_name):
     return None
 
 
-# --- 2. 爬取 MoneyDJ 基金名稱與前十大持股 ---
+# --- 2. 強化版 MoneyDJ 爬蟲（多站台輪詢 + 顯示具體錯誤原因） ---
 @st.cache_data(ttl=3600)
 def fetch_moneydj_holdings(fund_url_or_code):
   """
-    回傳 (fund_name, holdings_list)
-    holdings_list 格式: [(名稱, 權重), ...]
+    回傳 (fund_name, holdings_list, debug_msg)
     """
   input_str = fund_url_or_code.strip()
   if input_str.startswith("http"):
-    url = input_str
+    urls_to_try = [input_str]
   else:
-    url = f"https://tcbbank.moneydj.com/w/wr/wr04.djhtm?a={input_str}"
+    urls_to_try = [
+        f"https://www.moneydj.com/funddj/ya/yp013000.djhtm?a={input_str}",
+        f"https://tcbbank.moneydj.com/w/wr/wr04.djhtm?a={input_str}",
+        f"https://fubon-ebrokerdj.fbs.com.tw/w/wr/wr04.djhtm?a={input_str}",
+        f"https://cathaysec.moneydj.com/w/wr/wr04.djhtm?a={input_str}",
+    ]
 
   headers = {
       "User-Agent": (
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-      )
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,"
+          " like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      ),
+      "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
   }
-  try:
-    r = requests.get(url, headers=headers, timeout=10)
-    r.encoding = "big5"
-    html_text = r.text
-  except Exception:
-    return None, []
 
-  # 解析基金名稱
-  fund_name = "未識別基金名稱"
-  try:
-    soup = BeautifulSoup(html_text, "lxml")
-    # 優先找常見的 MoneyDJ 基金標題 class
-    title_tag = soup.find("td", class_="t10") or soup.find("title")
-    if title_tag:
-      raw_title = title_tag.get_text(strip=True)
-      # 清理多餘字眼（如 " - 持股明細"、" - FundDJ基智網"）
-      clean_title = re.split(
-          r"[-－_|｜]\s*(?:持股|基本資料|FundDJ|基智網|投資組合)", raw_title
-      )[0].strip()
-      if clean_title:
-        fund_name = clean_title
-  except Exception:
-    pass
+  last_error = ""
+  for url in urls_to_try:
+    try:
+      r = requests.get(url, headers=headers, timeout=10)
+      if r.status_code != 200:
+        last_error = f"HTTP 狀態碼錯誤：{r.status_code} ({url})"
+        continue
 
-  # 解析前十大持股表格
-  try:
-    tables = pd.read_html(html_text)
-  except Exception:
-    return fund_name, []
+      r.encoding = "cp950"
+      html_text = r.text
 
-  holdings = []
-  for df in tables:
-    cols_str = " ".join([str(c) for c in df.columns])
-    if (
-        "股票名稱" in cols_str
-        or "持股" in cols_str
-        or df.astype(str).apply(lambda x: x.str.contains("比例")).any().any()
-    ):
-      for _, row in df.iterrows():
-        vals = [str(v).strip() for v in row.values if pd.notna(v)]
-        if len(vals) >= 2:
-          name = vals[0]
-          if any(
-              k in name for k in ["股票名稱", "合計", "小計", "其他", "現金"]
-          ):
-            continue
-          weight_val = None
-          for v in vals[1:]:
-            m = re.search(r"(\d+\.\d+)", v.replace("%", "").replace(",", ""))
-            if m:
-              num = float(m.group(1))
-              if 0 < num < 30:
-                weight_val = num
-                break
-          if name and weight_val:
-            holdings.append((name, weight_val))
-      if holdings:
-        break
+      # 解析基金名稱
+      fund_name = "未識別基金名稱"
+      soup = BeautifulSoup(html_text, "lxml")
+      title_tag = soup.find("td", class_="t10") or soup.find("title")
+      if title_tag:
+        raw_title = title_tag.get_text(strip=True)
+        clean_title = re.split(
+            r"[-－_|｜]\s*(?:持股|基本資料|FundDJ|基智網|投資組合)", raw_title
+        )[0].strip()
+        if clean_title:
+          fund_name = clean_title
 
-  return fund_name, holdings[:10]
+      # 解析表格
+      tables = pd.read_html(html_text)
+      holdings = []
+      for df in tables:
+        cols_str = " ".join([str(c) for c in df.columns])
+        body_str = df.to_string()
+        if (
+            "股票名稱" in cols_str
+            or "持股" in cols_str
+            or "投資標的" in body_str
+            or "比例" in body_str
+        ):
+          for _, row in df.iterrows():
+            vals = [str(v).strip() for v in row.values if pd.notna(v)]
+            if len(vals) >= 2:
+              name = vals[0]
+              if any(
+                  k in name
+                  for k in [
+                      "股票名稱",
+                      "投資標的",
+                      "合計",
+                      "小計",
+                      "其他",
+                      "現金",
+                      "資料日期",
+                  ]
+              ):
+                continue
+              weight_val = None
+              for v in vals[1:]:
+                m = re.search(
+                    r"(\d+\.\d+)", v.replace("%", "").replace(",", "")
+                )
+                if m:
+                  num = float(m.group(1))
+                  if 0 < num < 30:
+                    weight_val = num
+                    break
+              if name and weight_val:
+                holdings.append((name, weight_val))
+          if holdings:
+            return fund_name, holdings[:10], "成功"
+
+      last_error = f"網頁已開啟，但找不到符合的持股表格 ({url})"
+    except Exception as e:
+      last_error = f"發生錯誤：{str(e)} ({url})"
+
+  return None, [], last_error
 
 
 # --- 3. 資料抓取函數 ---
@@ -223,15 +242,15 @@ if "imported_holdings_df" not in st.session_state:
 with st.sidebar:
   with st.expander("🔍 從 MoneyDJ 自動匯入基金前十大持股", expanded=True):
     st.caption(
-        "請貼上 MoneyDJ 基金代碼（例如 `ACUI25-UB0031`）或含 `?a=代碼` 的持股網址"
+        "請貼上 MoneyDJ 基金代碼（例如 `ACFH22`、`ACUI25-UB0031`）或完整持股網址"
     )
     dj_input = st.text_input("MoneyDJ 基金代碼或網址", value="")
     if st.button("抓取並自動轉換代碼", use_container_width=True):
       if dj_input:
         with st.spinner("正在爬取 MoneyDJ 並反查 Yahoo Finance 代碼..."):
-          fund_name, raw_holdings = fetch_moneydj_holdings(dj_input)
+          fund_name, raw_holdings, debug_msg = fetch_moneydj_holdings(dj_input)
           if not raw_holdings:
-            st.error("抓取失敗！請確認貼上的是「基金代碼」或「持股明細頁網址」（非首頁）。")
+            st.error(f"抓取失敗！原因：{debug_msg}")
           else:
             found_tickers = []
             found_weights = {}
@@ -243,7 +262,6 @@ with st.sidebar:
               if ticker:
                 found_tickers.append(ticker)
                 found_weights[ticker] = w
-                # 同步更新 number_input 的 key 值，確保介面立刻顯示新權重
                 st.session_state[f"w_{ticker}"] = float(w)
                 preview_rows.append({
                     "原始持股名稱": name,
@@ -459,3 +477,38 @@ if run_btn:
   st.subheader(f"🏆 最佳 ETF 組合（{n_etfs} 檔）")
 
   col1, col2, col3, col4 = st.columns(4)
+  col1.metric("日報酬相關係數", f"{best['corr']:.4f}")
+  col2.metric("年化追蹤誤差", f"{best['tracking_error']*100:.2f}%")
+  col3.metric("籃子累積報酬率", f"{(basket_cum.iloc[-1]-1)*100:.2f}%")
+  col4.metric(
+      "ETF 組合累積報酬率",
+      f"{(best['port_cum'].iloc[-1]-1)*100:.2f}%",
+      delta=f"{best['alpha']*100:+.2f}% (超額報酬)",
+  )
+
+  weight_str = " + ".join([
+      f"**{etf}** ({w*100:.1f}%)"
+      for etf, w in zip(best["combo"], best["weights"])
+      if w > 0.005
+  ])
+  st.info(f"最佳配置比例： {weight_str}")
+
+  # 繪製對比圖
+  st.subheader("📊 累積報酬率走勢對比")
+  fig = go.Figure()
+  fig.add_trace(
+      go.Scatter(
+          x=basket_cum.index,
+          y=(basket_cum - 1) * 100,
+          mode="lines",
+          name=(
+              st.session_state["imported_fund_name"]
+              if st.session_state["imported_fund_name"]
+              else "你的股票籃子"
+          ),
+          line=dict(color="#1f77b4", width=2.5),
+      )
+  )
+  fig.add_trace(
+      go.Scatter(
+          x=best["port_cum"].
