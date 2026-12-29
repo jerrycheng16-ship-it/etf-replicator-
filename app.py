@@ -379,4 +379,131 @@ if run_btn:
       else:
         st.success(f"✅ 共有 **{len(qualified)}** 個 ETF 組合成功打敗股票籃子！")
         display_pool = qualified
-        if "相關係
+        if "相關係數" in sort_metric:
+          display_pool.sort(key=lambda x: x["corr"], reverse=True)
+        else:
+          display_pool.sort(key=lambda x: x["tracking_error"])
+    else:
+      display_pool = results
+      if "相關係數" in sort_metric:
+        display_pool.sort(key=lambda x: x["corr"], reverse=True)
+      else:
+        display_pool.sort(key=lambda x: x["tracking_error"])
+
+    best = display_pool[0]
+
+  # --- 顯示最佳結果 ---
+  st.subheader(f"🏆 最佳 ETF 組合（{n_etfs} 檔）")
+
+  col1, col2, col3, col4 = st.columns(4)
+  col1.metric("日報酬相關係數", f"{best['corr']:.4f}")
+  col2.metric("年化追蹤誤差", f"{best['tracking_error']*100:.2f}%")
+  col3.metric("籃子累積報酬率", f"{(basket_cum.iloc[-1]-1)*100:.2f}%")
+  col4.metric(
+      "ETF 組合累積報酬率",
+      f"{(best['port_cum'].iloc[-1]-1)*100:.2f}%",
+      delta=f"{best['alpha']*100:+.2f}% (超額報酬)",
+  )
+
+  weight_str = " + ".join([
+      f"**{etf}** ({w*100:.1f}%)"
+      for etf, w in zip(best["combo"], best["weights"])
+      if w > 0.005
+  ])
+  st.info(f"最佳配置比例： {weight_str}")
+
+  # 繪製對比圖
+  st.subheader("📊 累積報酬率走勢對比")
+  fig = go.Figure()
+  fig.add_trace(
+      go.Scatter(
+          x=basket_cum.index,
+          y=(basket_cum - 1) * 100,
+          mode="lines",
+          name=(
+              st.session_state["imported_fund_name"]
+              if st.session_state["imported_fund_name"]
+              else "你的股票籃子"
+          ),
+          line=dict(color="#1f77b4", width=2.5),
+      )
+  )
+  fig.add_trace(
+      go.Scatter(
+          x=best["port_cum"].index,
+          y=(best["port_cum"] - 1) * 100,
+          mode="lines",
+          name="最佳 ETF 組合",
+          line=dict(
+              color="#2ca02c" if best["beat"] else "#ff7f0e",
+              width=2.5,
+              dash="dash",
+          ),
+      )
+  )
+  fig.update_layout(
+      xaxis_title="日期",
+      yaxis_title="累積報酬率 (%)",
+      hovermode="x unified",
+      legend=dict(
+          orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1
+      ),
+      height=450,
+  )
+  st.plotly_chart(fig, use_container_width=True)
+
+  # 排行榜表格
+  st.subheader(f"📋 前 5 名符合條件的 {n_etfs} 檔 ETF 組合")
+  top_rows = []
+  for i, r in enumerate(display_pool[:5], start=1):
+    combo_desc = " / ".join([
+        f"{e} ({w*100:.1f}%)"
+        for e, w in zip(r["combo"], r["weights"])
+        if w > 0.005
+    ])
+    top_rows.append({
+        "排名": i,
+        "ETF 組合與權重": combo_desc,
+        "是否打敗籃子": "✅ 是" if r["beat"] else "❌ 否",
+        "超額報酬 (%)": round(r["alpha"] * 100, 2),
+        "相關係數": round(r["corr"], 4),
+        "年化追蹤誤差 (%)": round(r["tracking_error"] * 100, 2),
+        "組合累積報酬 (%)": round((r["port_cum"].iloc[-1] - 1) * 100, 2),
+    })
+  st.dataframe(pd.DataFrame(top_rows), use_container_width=True, hide_index=True)
+
+  with st.expander("查看各標的資料起始日與股票籃子權重"):
+    info_rows = []
+    for t in all_tickers:
+      d_str = (
+          first_valid_dates[t].strftime("%Y-%m-%d")
+          if pd.notna(first_valid_dates[t])
+          else "無資料"
+      )
+      is_basket = t in stock_tickers
+      w_pct = (
+          round(stock_weights[stock_tickers.index(t)] * 100, 2)
+          if is_basket
+          else "-"
+      )
+      info_rows.append({
+          "代號": t,
+          "類別": "股票籃子" if is_basket else "ETF 候選池",
+          "籃子權重 (%)": w_pct,
+          "最早有效資料日": d_str,
+      })
+    st.dataframe(
+        pd.DataFrame(info_rows), use_container_width=True, hide_index=True
+    )
+
+  st.caption(
+      f"實際對齊資料期間：{prices.index[0].strftime('%Y-%m-%d')} 至"
+      f" {prices.index[-1].strftime('%Y-%m-%d')}（共 {len(prices)}"
+      " 個共同交易日，採用還原股價計算）。"
+  )
+
+else:
+  st.info(
+      "👈 請在左側貼上基金持股明細或手動輸入股票籃子，然後點擊「**"
+      "🚀 開始分析**」。"
+  )
