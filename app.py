@@ -18,7 +18,7 @@ st.markdown("""
 """)
 
 # 固定 ETF 候選池
-ETF_POOL = ["IVV", "QQQ", "SMH", "ACWI", "AAXJ", "EEM", "EWT", "DIA"]
+ETF_POOL = ["IVV", "QQQ", "SMH", "SOXX", "ACWI", "AAXJ", "EEM", "EWT", "DIA"]
 
 
 # --- 1. 透過 Yahoo Finance Search API 將公司名稱反查為股票代碼 ---
